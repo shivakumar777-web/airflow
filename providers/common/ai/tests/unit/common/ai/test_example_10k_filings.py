@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-"""The 10-K examples check each filing against the 10-K spec before embedding it."""
+"""The 10-K examples save each filing to a file, load it with the loader, and check it against the 10-K spec."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ import importlib
 from unittest.mock import patch
 
 import pytest
+
+from airflow.providers.common.ai.operators.document_loader import DocumentLoaderOperator
 
 # EDGAR's list of a company's recent filings, newest first: an 8-K came after the latest 10-K.
 SUBMISSIONS = {
@@ -66,9 +68,9 @@ def _filing_html(without: str | None = None) -> str:
 
 
 def _as_text(item: str) -> str:
-    """The item as the example cuts it out: entities decoded, spaces collapsed, up to the next item."""
+    """The item as the example cuts it out: its heading, then its text, with entities decoded."""
     title, text = ITEMS[item]
-    return " ".join(f"Item {item}. {title} {text * 4}".replace("&#8217;", "\u2019").split())
+    return f"Item {item}. {title}\n\n{(text * 4).strip()}".replace("&#8217;", "\u2019")
 
 
 @pytest.fixture(params=["example_llamaindex_10k", "example_langchain_10k"])
@@ -81,21 +83,54 @@ def example(request):
         yield module
 
 
-def test_a_filing_that_meets_the_spec_becomes_one_labeled_document_per_item(example):
-    with patch.object(example, "_edgar_get_text", autospec=True, return_value=_filing_html()) as get_text:
-        documents = example._fetch_filing("AAPL")
+def _load(example, folder, html: str) -> list[dict]:
+    """Save the filing as the example's download_filings task does, then load it as load_filings does."""
+    with patch.object(example, "_edgar_get_bytes", autospec=True, return_value=html.encode()):
+        kwargs = example._download_filing("AAPL", str(folder))
+    return DocumentLoaderOperator(
+        task_id="load_filings", encoding_errors="replace", on_file_error="skip", **kwargs
+    ).execute(context={})
 
-    get_text.assert_called_once_with(
+
+def test_a_filing_is_saved_once_under_its_cik_and_accession_number(example, tmp_path):
+    with patch.object(example, "_edgar_get_bytes", autospec=True, return_value=b"<p>10-K</p>") as get_bytes:
+        first = example._download_filing("AAPL", str(tmp_path))
+        second = example._download_filing("AAPL", str(tmp_path))
+
+    path = tmp_path / "320193" / "000032019325000079" / "aapl-20250927.htm"
+    get_bytes.assert_called_once_with(
         "https://www.sec.gov/Archives/edgar/data/320193/000032019325000079/aapl-20250927.htm"
     )
+    assert path.read_bytes() == b"<p>10-K</p>"
+    assert (
+        first
+        == second
+        == {
+            "source_path": str(path),
+            "metadata_fields": {
+                "cik": "0000320193",
+                "ticker": "AAPL",
+                "company": "Apple Inc.",
+                "form_type": "10-K",
+                "fiscal_period_end": "2025-09-27",
+                "filing_date": "2025-10-31",
+            },
+        }
+    )
+
+
+def test_a_filing_that_meets_the_spec_becomes_one_labeled_document_per_item(example, tmp_path):
+    documents = example._check_filing(_load(example, tmp_path, _filing_html()))
+
     metadata = {
+        "file_name": "aapl-20250927.htm",
+        "file_path": str(tmp_path / "320193" / "000032019325000079" / "aapl-20250927.htm"),
         "cik": "0000320193",
         "ticker": "AAPL",
         "company": "Apple Inc.",
         "form_type": "10-K",
         "fiscal_period_end": "2025-09-27",
         "filing_date": "2025-10-31",
-        "file_name": "aapl-20250927.htm",
     }
     assert documents == [
         {
@@ -106,12 +141,12 @@ def test_a_filing_that_meets_the_spec_becomes_one_labeled_document_per_item(exam
     ]
 
 
-def test_a_filing_with_an_item_only_in_its_table_of_contents_is_held_back(example, caplog):
+def test_a_filing_with_an_item_only_in_its_table_of_contents_is_held_back(example, tmp_path, caplog):
     # Embedding it would index the filing's cover pages and boilerplate in place of its risk factors.
-    with patch.object(example, "_edgar_get_text", autospec=True, return_value=_filing_html(without="1A")):
-        documents = example._fetch_filing("AAPL")
+    loaded = _load(example, tmp_path, _filing_html(without="1A"))
+    caplog.clear()
 
-    assert documents is None
+    assert example._check_filing(loaded) is None
     assert caplog.messages == [
-        "Held back AAPL's 10-K (aapl-20250927.htm): Item 1A. Risk Factors has 23 characters, fewer than 200"
+        "Held back AAPL's 10-K (aapl-20250927.htm): Item 1A. Risk Factors has 31 characters, fewer than 200"
     ]

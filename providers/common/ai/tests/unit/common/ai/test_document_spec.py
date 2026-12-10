@@ -74,6 +74,9 @@ def test_the_10k_spec_checks_metadata_and_labels_documents():
             id="non-breaking-spaces",
         ),
         pytest.param(
+            Section(item="1A", title="Risk Factors"), "Item 1A. | Risk Factors", id="table-cell-break"
+        ),
+        pytest.param(
             SPEC.required_sections[2],
             "Item 7. Management\u2019s Discussion and Analysis of Financial Condition and Results of Operations",
             id="curly-apostrophe",

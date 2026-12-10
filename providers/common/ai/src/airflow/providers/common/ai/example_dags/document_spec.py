@@ -56,11 +56,13 @@ class Section(BaseModel, extra="forbid"):
         """
         Return this item's text, from its heading to the next item's heading, or "" without one.
 
-        The heading matches in any case and spacing, with either kind of apostrophe. A table of
-        contents lists the heading too, with little text after it, so the longest span is taken.
+        The heading matches in any case and spacing, with either kind of apostrophe, and across
+        the cell break of a filing that lays its headings out as a table, ``Item 1A. | Risk
+        Factors``. A table of contents lists the heading too, with little text after it, so the
+        longest span is taken.
         """
         title = r"\s+".join(re.escape(word).replace("'", "['\u2019]") for word in self.title.split())
-        heading = re.compile(rf"\bitem\s+{re.escape(self.item)}\b[\s.:\u2013\u2014-]*{title}", re.IGNORECASE)
+        heading = re.compile(rf"\bitem\s+{re.escape(self.item)}\b[\s.:|\u2013\u2014-]*{title}", re.IGNORECASE)
         spans = []
         for match in heading.finditer(text):
             end = _NEXT_ITEM.search(text, match.end())

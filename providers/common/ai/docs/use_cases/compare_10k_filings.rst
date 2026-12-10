@@ -20,9 +20,9 @@ Compare companies' 10-K filings
 
 An analyst wants to know which of several companies carries the most concentrated risk and
 which is growing fastest, grounded in the filings rather than the model's memory. A weekly
-Dag fetches each latest 10-K from SEC EDGAR, checks it against a document spec, and indexes
-the items the spec requires. An on-demand Dag has the model
-split the question per company, retrieves against each index in its own task so a missing
+Dag saves each company's latest 10-K from SEC EDGAR as a file, loads it with
+``DocumentLoaderOperator``, checks it against a document spec, and indexes the items the
+spec requires. An on-demand Dag has the model split the question per company, retrieves against each index in its own task so a missing
 index retries alone, and writes a structured report. On Airflow 3.1+, a human edits the
 question on the way in and approves the report on the way out.
 
@@ -31,6 +31,9 @@ Two variants build the same graph: LlamaIndex operators, or LangChain with FAISS
 What this demonstrates
 ----------------------
 
+* :doc:`../operators/document_loader` -- one mapped task per filing parses its HTML. A
+  filing saved by an earlier run is not downloaded again, and one that cannot be parsed is
+  skipped and listed in the ``skipped_files`` XCom.
 * :doc:`../operators/llamaindex_embedding` and
   :doc:`../operators/llamaindex_retrieval` -- index per ticker on a schedule, retrieve
   per sub-question on demand.
@@ -79,12 +82,18 @@ with ``airflow dags test``), and the run finishes without the review step. The
 ``synthesize_report`` XCom holds the ``AnalysisReport``.
 
 The Dags share only the index path ``INDEX_BASE_DIR/<lowercased ticker>``, so index a
-ticker before analyzing it.
+ticker before analyzing it. Filings are saved under the index Dag's ``filings_path`` param,
+one file per filing at ``<CIK>/<accession number>/<document>``. The default is a local
+folder; when tasks run on more than one machine, use object storage, such as
+``s3://aws_default@bucket/filings/10k``, so the task that loads a filing can read what the
+task that saved it wrote.
 
 The indexing Dag
 ----------------
 
-One mapped ``LlamaIndexEmbeddingOperator`` per ticker, weekly:
+Weekly: one task saves the filings, one mapped ``DocumentLoaderOperator`` per filing parses
+them, one task checks them against the spec, and one mapped ``LlamaIndexEmbeddingOperator``
+per ticker indexes the items:
 
 .. exampleinclude:: /../../ai/src/airflow/providers/common/ai/example_dags/example_llamaindex_10k.py
     :language: python
@@ -119,8 +128,9 @@ Adapting it
 * Change ``DEFAULT_TICKERS``, or pass ``tickers`` as a param of the index Dag. The analysis
   Dag takes them as a param only before Airflow 3.1; on 3.1+ the analyst enters them. Any
   US-listed company works; EDGAR resolves the ticker.
-* Replace ``fetch_filings`` with your own document source; give each filing the metadata the
-  spec requires, and nothing downstream cares where the text came from.
+* Replace ``download_filings`` with your own document source: save each document as a file
+  and pass the metadata the spec requires as the loader's ``metadata_fields``. Nothing
+  downstream cares where the files came from, and PDF or DOCX files work the same way.
 * Edit ``filings_10k.spec.yaml`` to require other items, such as Item 7A on market risk; the
   examples embed whichever items the spec requires.
 * Tighten ``UsageLimits`` on ``synthesize_report`` to cap spend per run.

@@ -31,8 +31,10 @@ is supported -- configure via the ``tickers`` Dag parameter.
 
 .. code-block:: text
 
-    fetch_filings (@task, live from SEC EDGAR, checked against the 10-K spec)
-        -> build_index (LlamaIndexEmbeddingOperator, mapped x N companies)
+    download_filings (@task, each company's latest 10-K from SEC EDGAR, saved as a file)
+        -> load_filings  (DocumentLoaderOperator, mapped x N filings)
+        -> check_filings (@task, checked against the 10-K spec, cut into its items)
+        -> build_index   (LlamaIndexEmbeddingOperator, mapped x N companies)
 
 ``example_llamaindex_10k_analysis`` (manual trigger):
 
@@ -61,6 +63,10 @@ is supported -- configure via the ``tickers`` Dag parameter.
 * On Airflow 3.1+, an analyst enters the question and reviews the report
   before it reaches the investment committee. Before 3.1, the question and
   tickers come from the Dag params and the report is left in XCom.
+* Each filing is saved under the ``filings_path`` Dag param and parsed by
+  ``DocumentLoaderOperator``. A filing already saved is not downloaded again,
+  and one that cannot be parsed is skipped and listed in the loader's
+  ``skipped_files`` XCom.
 * Each filing is checked against ``filings_10k.spec.yaml`` before it is
   embedded. A filing without the required metadata or items is held back,
   with the reasons in the task log, and its company keeps its last good
@@ -79,10 +85,8 @@ Before running:
 
 from __future__ import annotations
 
-import html
 import json
 import logging
-import re
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -92,10 +96,11 @@ from pydantic import BaseModel
 from pydantic_ai.usage import UsageLimits
 
 from airflow.providers.common.ai.example_dags.document_spec import DocumentSpec
+from airflow.providers.common.ai.operators.document_loader import DocumentLoaderOperator
 from airflow.providers.common.ai.operators.llamaindex_embedding import LlamaIndexEmbeddingOperator
 from airflow.providers.common.ai.operators.llamaindex_retrieval import LlamaIndexRetrievalOperator
 from airflow.providers.common.ai.operators.llm import LLMOperator
-from airflow.providers.common.compat.sdk import Param, dag, task
+from airflow.providers.common.compat.sdk import ObjectStoragePath, Param, dag, task
 from airflow.providers.common.compat.version_compat import AIRFLOW_V_3_1_PLUS
 
 # Human-in-the-loop operators need Airflow 3.1+. Before that, the question comes from the Dag
@@ -110,6 +115,9 @@ if AIRFLOW_V_3_1_PLUS:
 LLM_CONN_ID = "pydanticai_default"
 LLAMAINDEX_CONN_ID = "llamaindex_default"
 INDEX_BASE_DIR = "/opt/airflow/data/indexes/10k"
+# Where filings are saved, one file per filing. Use object storage, such as
+# "s3://aws_default@bucket/filings/10k", when tasks run on more than one machine.
+FILINGS_PATH = "/opt/airflow/data/filings/10k"
 DEFAULT_TICKERS = "AAPL,MSFT,UBER,LYFT,AMZN"
 
 # What each filing must meet before it is embedded: its metadata, and the items it must
@@ -168,17 +176,11 @@ def _edgar_get_json(url: str) -> Any:
         return json.loads(resp.read())
 
 
-def _edgar_get_text(url: str) -> str:
-    """GET an HTML/text document from SEC EDGAR."""
+def _edgar_get_bytes(url: str) -> bytes:
+    """GET a document from SEC EDGAR, such as a filing's HTML, whole."""
     req = urllib.request.Request(url, headers={"User-Agent": EDGAR_USER_AGENT})
     with urllib.request.urlopen(req, timeout=60) as resp:
-        return resp.read().decode("utf-8", errors="replace")
-
-
-def _strip_html_tags(html_text: str) -> str:
-    """Remove HTML tags and decode entities, such as ``&#160;`` in ``Item&#160;1A``, returning plain text."""
-    text = re.sub(r"<[^>]+>", " ", html_text)
-    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+        return resp.read()
 
 
 def _resolve_ticker(ticker: str) -> tuple[int, str]:
@@ -197,7 +199,8 @@ def _find_latest_annual_report(cik: int) -> dict[str, str]:
     """
     Find the latest annual report the 10-K spec allows, a 10-K or a 10-KT, for a company.
 
-    Returns its URL, document name, form type, filing date, and the date its fiscal year ended.
+    Returns its URL, accession number, document name, form type, filing date, and the date its
+    fiscal year ended.
     """
     padded = f"{cik:010d}"
     recent = _edgar_get_json(f"https://data.sec.gov/submissions/CIK{padded}.json")["filings"]["recent"]
@@ -207,6 +210,7 @@ def _find_latest_annual_report(cik: int) -> dict[str, str]:
             primary_doc = recent["primaryDocument"][i]
             return {
                 "url": f"https://www.sec.gov/Archives/edgar/data/{cik}/{accession}/{primary_doc}",
+                "accession": accession,
                 "file_name": primary_doc,
                 "form_type": form,
                 "filing_date": recent["filingDate"][i],
@@ -215,33 +219,51 @@ def _find_latest_annual_report(cik: int) -> dict[str, str]:
     raise ValueError(f"No 10-K or 10-KT filing found for CIK {padded}")
 
 
-def _fetch_filing(ticker: str) -> list[dict] | None:
+def _download_filing(ticker: str, folder: str) -> dict[str, Any]:
     """
-    Fetch a company's latest annual report and cut it into the items the 10-K spec requires.
+    Save a company's latest annual report under ``folder``, unless it is already there.
+
+    Each filing has a path of its own, ``<cik>/<accession number>/<document>``, so a filing saved
+    by an earlier run is not downloaded again. Returns the loader's arguments for it: the file, and
+    the EDGAR metadata to attach to it.
+    """
+    cik, company_name = _resolve_ticker(ticker)
+    filing = _find_latest_annual_report(cik)
+    path = ObjectStoragePath(folder) / str(cik) / filing["accession"] / filing["file_name"]
+    if not path.exists():
+        # Downloaded whole before it is written, so a dropped connection leaves no partial file.
+        content = _edgar_get_bytes(filing["url"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    return {
+        "source_path": str(path),
+        "metadata_fields": {
+            "cik": f"{cik:010d}",
+            "ticker": ticker,
+            "company": company_name,
+            "form_type": filing["form_type"],
+            "fiscal_period_end": filing["fiscal_period_end"],
+            "filing_date": filing["filing_date"],
+        },
+    }
+
+
+def _check_filing(documents: list[dict]) -> list[dict] | None:
+    """
+    Check a loaded filing against the 10-K spec, and cut it into the items the spec requires.
 
     Returns one labeled document per item, or None when the filing breaks the spec: embedding a
     filing whose items cannot be found would index its cover pages and boilerplate instead.
     """
-    cik, company_name = _resolve_ticker(ticker)
-    filing = _find_latest_annual_report(cik)
-    metadata = {
-        "cik": f"{cik:010d}",
-        "ticker": ticker,
-        "company": company_name,
-        "form_type": filing["form_type"],
-        "fiscal_period_end": filing["fiscal_period_end"],
-        "filing_date": filing["filing_date"],
-        "file_name": filing["file_name"],
-    }
-    text = _strip_html_tags(_edgar_get_text(filing["url"]))
-    report = SPEC.check([{"text": text, "metadata": metadata}], by_section=True)
+    report = SPEC.check(documents, by_section=True)
     if problems := report["problems"]:
+        metadata = documents[0]["metadata"]
         log.warning(
             "Held back %s's %s (%s): %s",
-            ticker,
-            filing["form_type"],
-            filing["file_name"],
-            "; ".join(problems[filing["file_name"]]),
+            metadata["ticker"],
+            metadata["form_type"],
+            metadata["file_name"],
+            "; ".join(problems[metadata["file_name"]]),
         )
         return None
     return report["ok"]
@@ -286,6 +308,11 @@ DEFAULT_QUESTION = (
             type="string",
             description="Comma-separated stock tickers to fetch and index (e.g. AAPL,MSFT,UBER)",
         ),
+        "filings_path": Param(
+            FILINGS_PATH,
+            type="string",
+            description="Folder or object storage path where filings are saved, one file per filing",
+        ),
     },
     tags=["example", "llamaindex", "10k"],
 )
@@ -298,24 +325,35 @@ def example_llamaindex_10k_index():
 
     Task graph::
 
-        fetch_filings (@task, live from SEC EDGAR, checked against the 10-K spec)
-            -> build_index (LlamaIndexEmbeddingOperator x N companies)
+        download_filings (@task, each company's latest 10-K from SEC EDGAR, saved as a file)
+            -> load_filings  (DocumentLoaderOperator x N filings)
+            -> check_filings (@task, checked against the 10-K spec, cut into its items)
+            -> build_index   (LlamaIndexEmbeddingOperator x N companies)
     """
 
     # [START 10k_index_dtm]
     @task
-    def fetch_filings(params: dict) -> list[dict]:
+    def download_filings(params: dict) -> list[dict]:
         tickers = [t.strip().upper() for t in params["tickers"].split(",") if t.strip()]
+        return [_download_filing(ticker, params["filings_path"]) for ticker in tickers]
+
+    # One task per filing. A file that cannot be parsed is skipped and listed in the
+    # ``skipped_files`` XCom; a stray byte that is not UTF-8 is replaced rather than failing it.
+    load_filings = DocumentLoaderOperator.partial(
+        task_id="load_filings",
+        encoding_errors="replace",
+        on_file_error="skip",
+    ).expand_kwargs(download_filings())
+
+    @task
+    def check_filings(loaded: list[list[dict]]) -> list[dict]:
         result = []
-        for ticker in tickers:
-            # A company whose filing breaks the spec is left out, so it keeps its last good index.
-            if (documents := _fetch_filing(ticker)) is not None:
-                result.append(
-                    {
-                        "documents": documents,
-                        "persist_dir": f"{INDEX_BASE_DIR}/{ticker.lower()}",
-                    }
-                )
+        for documents in loaded:
+            # A company whose filing was skipped or breaks the spec is left out, so it keeps its
+            # last good index.
+            if documents and (items := _check_filing(documents)) is not None:
+                ticker = documents[0]["metadata"]["ticker"]
+                result.append({"documents": items, "persist_dir": f"{INDEX_BASE_DIR}/{ticker.lower()}"})
         return result
 
     LlamaIndexEmbeddingOperator.partial(
@@ -324,7 +362,7 @@ def example_llamaindex_10k_index():
         llm_conn_id=LLAMAINDEX_CONN_ID,
         chunk_size=512,
         chunk_overlap=50,
-    ).expand_kwargs(fetch_filings())
+    ).expand_kwargs(check_filings(load_filings.output))
     # [END 10k_index_dtm]
 
 
